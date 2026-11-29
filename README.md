@@ -1,3 +1,29 @@
+## ros2_eventdispatch (kilted) - 0.3.1-1
+
+The packages in the `ros2_eventdispatch` repository were released into the `kilted` distro by running `/home/hatch/workspace/bloom-venv/bin/bloom-release --track kilted --rosdistro kilted --no-web --no-pull-request ros2_eventdispatch` on `Sun, 29 Nov 2026 02:24:21 -0000`
+
+These packages were released:
+- `eventdispatch_python`
+- `eventdispatch_ros2`
+- `eventdispatch_ros2_interfaces`
+
+Version of package(s) in repository `ros2_eventdispatch`:
+
+- upstream repository: https://github.com/cyan-at/ros2_eventdispatch.git
+- release repository: https://github.com/ros2-gbp/ros2_eventdispatch-release.git
+- rosdistro version: `0.3.0-1`
+- old version: `0.3.0-1`
+- new version: `0.3.1-1`
+
+Versions of tools used:
+
+- bloom version: `0.14.4`
+- catkin_pkg version: `1.1.1`
+- rosdep version: `0.27.0`
+- rosdistro version: `1.1.0`
+- vcstools version: `0.1.42`
+
+
 ## ros2_eventdispatch (jazzy) - 0.3.1-1
 
 The packages in the `ros2_eventdispatch` repository were released into the `jazzy` distro by running `/home/hatch/workspace/bloom-venv/bin/bloom-release --track jazzy --rosdistro jazzy --no-web --no-pull-request ros2_eventdispatch` on `Sun, 29 Nov 2026 02:18:29 -0000`
