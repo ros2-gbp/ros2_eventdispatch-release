@@ -90,10 +90,12 @@ class KeyboardThread2(KeyboardThread):
             if "cs_registry" in blackboard["volatile"]:
                 with blackboard["volatile"]["cs_registry_l"]:
                     for k, v in blackboard["volatile"]["cs_registry"].items():
-                        for s in v.semaphores.values():
-                            s[0]["status"] = -1
-                            # or just look at cs.mutable_hb?
-                            s[1].release()
+                        # swap the waiting rights out (as clear_cs_waits does)
+                        with v.right_lock:
+                            rights, v.semaphores = v.semaphores, {}
+                        for mutable_shared, sem in rights.values():
+                            mutable_shared["status"] = -1
+                            sem.release()
 
             # stop this thread
             with mutable_hb['hb_lock']:
@@ -275,10 +277,12 @@ def main():
         if "cs_registry" in blackboard["volatile"]:
             with blackboard["volatile"]["cs_registry_l"]:
                 for k, v in blackboard["volatile"]["cs_registry"].items():
-                    for s in v.semaphores.values():
-                        s[0]["status"] = -1
-                        # or just look at cs.mutable_hb?
-                        s[1].release()
+                    # swap the waiting rights out (as clear_cs_waits does)
+                    with v.right_lock:
+                        rights, v.semaphores = v.semaphores, {}
+                    for mutable_shared, sem in rights.values():
+                        mutable_shared["status"] = -1
+                        sem.release()
 
         print("killing ed1_thread")
         blackboard[ed1.hb_key] = False
