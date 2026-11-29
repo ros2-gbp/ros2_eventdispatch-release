@@ -1,12 +1,11 @@
-"""Learning surface of the eventdispatch framework.
+"""Recording surface of the eventdispatch framework.
 
 Every language implementation of the framework keeps one module like
-this one: the surface that learning / training code programs against.
-Training code imports from here, never from core internals.
+this one: the surface that consumers of event completions program
+against. Consumers import from here, never from core internals.
 
-Recording is what makes learning possible on this framework: an
-event that opts in has its completion written as a record, and the
-records are what a training or inference loop reads.
+An event that opts in to recording has its completion written as a
+record to the recordings field, where a consumer reads it.
 
   RecordingEvent   -- the Event base class that opts in to recording.
                       A sibling of SimEvent (both are ClockedEvent,
@@ -16,12 +15,11 @@ records are what a training or inference loop reads.
                       PREEMPTED records to the recordings field.
   SimClockRecordingDispatch  -- RecordingMixin on SimClockCSBQCVED
                       (eventdispatch.sim): quoted durations, a
-                      simulated clock. Training runs here.
+                      simulated clock.
   WallClockRecordingDispatch -- RecordingMixin on CSBQCVED
                       (eventdispatch.composite_semaphore): each
                       recording event's run_outcome() runs on its
-                      own thread, in real time. Inference and
-                      calibration on hardware run here.
+                      own thread, in real time.
   RecordingLog     -- the recordings field's type.
 
 Events that do not inherit RecordingEvent run untouched on both
@@ -39,8 +37,8 @@ Recording protocol (the contract RecordingEvent subclasses follow):
       event's effects; return what happened.
   wake -> the event's own decision: class default True,
       settable per outcome from run_outcome(). A record whose wake
-      is True always wakes the policy -- binding on the harness,
-      not a hint. The dispatch never decides wake.
+      is True requests the consumer's attention, and the consumer
+      must honor it. The dispatch never decides wake.
   on_preempt(ed) -> optional. Called when the event is preempted,
       after run_outcome() on the wall clock (so it wins); it may
       set self.wake and may return a dict of notes for the record.
@@ -60,12 +58,11 @@ duration, and actual_duration when the event set it. A preempted
 recording event gets a record too, with outcome PREEMPTED, its
 elapsed time (and, on the sim clock, its progress fraction), and on
 the wall clock whatever run_outcome() returned as partial_outcome.
-A training or inference loop consumes the log by take() -- block for
-the next record, drain everything that has landed -- and engages the
-policy on every record whose wake is set. Draining on use is the
-field's hygiene: it has exactly one consumer, so the buffer never
-holds more than one decision interval's records. The dispatch
-itself never engages a policy; notification stops at the field.
+A consumer reads the log by take() -- block for the next record,
+drain everything that has landed. Draining on use is the field's
+hygiene: it has exactly one consumer, so the buffer never holds
+more than what has landed since the last take(). The dispatch's
+responsibility stops at the field.
 
 Clock settling (sim clock only): a quote is a commitment the outcome
 may settle short of. When run_outcome() sets self.actual_duration
@@ -112,9 +109,9 @@ class RecordingLog:
     records, in order, drained on use.
 
     Writers append (the recording dispatch, on whichever thread
-    the completion lands). The one reader -- the harness --
-    consumes by take(): records leave the buffer as they are read,
-    so the buffer stays bounded by one decision interval no matter
+    the completion lands). The one reader consumes by take():
+    records leave the buffer as they are read, so the buffer stays
+    bounded by what has landed since the last take(), no matter
     how long the run. snapshot() is a non-consuming peek, for tests
     and diagnostics only; it is not a read path.
     """
@@ -157,8 +154,8 @@ class RecordingEvent(ClockedEvent):
     and optionally on_preempt(); never finish().
 
     wake: class-level default True; run_outcome() / on_preempt()
-    may set self.wake. A record whose wake is True always wakes the
-    policy.
+    may set self.wake. A record whose wake is True requests the
+    consumer's attention.
 
     actual_duration: None unless the outcome consumed less than
     quoted (sim clock settling, module docstring). Recorded when
