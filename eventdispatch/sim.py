@@ -65,7 +65,7 @@ The dispatch stamps started_at / quoted_duration on any event it
 quotes, and ClockedEvent (eventdispatch.common1) exposes the
 clock through now(), so the same event interface is implemented
 against every simulator. Any event that quotes a duration runs
-here -- a SimEvent, or a RecordingEvent (eventdispatch.learning)
+here -- a SimEvent, or a RecordingEvent (eventdispatch.recording)
 on SimClockRecordingDispatch.
 Engine adapters subclass SimClockCSBQCVED and override
 step_world() only.
@@ -98,7 +98,7 @@ class SimEvent(ClockedEvent):
     The clock stamps (started_at / quoted_duration) and helpers
     (now / elapsed / progress) come from ClockedEvent
     (eventdispatch.common1), shared with RecordingEvent
-    (eventdispatch.learning).
+    (eventdispatch.recording).
     """
 
     def dispatch(self, ed, *args, **kwargs):
@@ -114,7 +114,7 @@ class SimEvent(ClockedEvent):
 class SimClockCSBQCVED(CSBQCVED):
     """CSBQCVED on a simulated clock (see module docstring).
 
-    Pure dispatch machinery: no policy, no world, no iterables.
+    Pure dispatch machinery: no world, no iterables.
     Self-sufficient: run() is the advance driver. post_cb is
     inherited untouched; prior_cb reuses the base's CS
     partition and returns the CS gate as a verdict instead of
