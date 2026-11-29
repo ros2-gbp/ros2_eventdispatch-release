@@ -1,4 +1,4 @@
-"""Tests for the recording surface (eventdispatch.learning).
+"""Tests for the recording surface (eventdispatch.recording).
 
 Run: python3 -m pytest tests/
 """
@@ -9,7 +9,7 @@ import pytest
 
 from eventdispatch.common1 import CommonEvent
 from eventdispatch.core import Blackboard
-from eventdispatch.learning import (
+from eventdispatch.recording import (
     PREEMPTED, RECORDINGS_KEY, RecordingEvent, RecordingLog,
     SimClockRecordingDispatch, WallClockRecordingDispatch)
 from eventdispatch.sim import SimClockCSBQCVED, SimEvent
