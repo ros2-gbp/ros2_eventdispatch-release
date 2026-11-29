@@ -1,13 +1,13 @@
-"""Example learning: shake out the learning surface (learning.py).
+"""Example recording: shake out the recording surface (recording.py).
 
 Trivial RecordingEvents on both recording dispatches over a
 Blackboard, following example_core / example_cs's shape. What this
 demonstrates (RecordingEvent, SimClockRecordingDispatch and
-WallClockRecordingDispatch from eventdispatch.learning):
+WallClockRecordingDispatch from eventdispatch.recording):
 
   1. Sim clock: events quote durations; records land in the
      dispatch's recordings field in duration order, not enqueue
-     order, and the harness drains them with take().
+     order, and the reader drains them with take().
   2. A zero-arg event dispatches from the queue (RecordingEvent's
      deserialize drops the non-empty-tail check).
   3. A quote is a commitment the outcome may settle short of: an
@@ -21,7 +21,7 @@ WallClockRecordingDispatch from eventdispatch.learning):
      wall clock it stops cooperatively and its partial outcome is
      recorded; on_preempt() decides its wake.
 
-Run:  python -m eventdispatch.example_learning
+Run:  python -m eventdispatch.example_recording
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ import threading
 import time
 
 from eventdispatch.core import Blackboard
-from eventdispatch.learning import (
+from eventdispatch.recording import (
     PREEMPTED, RecordingEvent, SimClockRecordingDispatch,
     WallClockRecordingDispatch)
 
@@ -60,7 +60,7 @@ class PingEvent(RecordingEvent):
 
 class WaitEvent(RecordingEvent):
     """Wall clock: waits up to `secs`, stopping early if preempted.
-    A preempt does not wake the policy (on_preempt)."""
+    A preempt does not request attention (on_preempt)."""
 
     def run_outcome(self, ed, secs):
         if self.wait_preempt(float(secs)):
@@ -98,10 +98,10 @@ def run_sim():
     blackboard["WorkEvent"] = WorkEvent
     blackboard["PingEvent"] = PingEvent
 
-    ed = SimClockRecordingDispatch(blackboard, "learning")
-    blackboard["learning"] = ed
+    ed = SimClockRecordingDispatch(blackboard, "recording")
+    blackboard["recording"] = ed
     thread = threading.Thread(
-        target=ed.run, args=(blackboard, "learning", None, None))
+        target=ed.run, args=(blackboard, "recording", None, None))
     thread.start()
 
     # out-of-order quotes, plus a zero-arg event
@@ -167,7 +167,7 @@ def run_wall():
 def main():
     run_sim()
     run_wall()
-    print("learning surface constructs and runs on both clocks")
+    print("recording surface constructs and runs on both clocks")
 
 
 if __name__ == "__main__":
