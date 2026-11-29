@@ -1,1 +1,1 @@
-{"base": "fba2293", "parent": "debian/rolling/eventdispatch_ros2", "previous": "bafdfde", "trim": "", "trimbase": ""}
+{"base": "6cd2bda", "parent": "debian/rolling/eventdispatch_ros2", "previous": "f35d59c", "trim": "", "trimbase": ""}
