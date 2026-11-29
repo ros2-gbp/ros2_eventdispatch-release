@@ -161,7 +161,7 @@ class ClockedEvent(CommonEvent):
     a CommonEvent that reads its dispatch's clock.
 
     The shared base of SimEvent (eventdispatch.sim) and
-    RecordingEvent (eventdispatch.learning): the time stamps and
+    RecordingEvent (eventdispatch.recording): the time stamps and
     clock helpers both need, independent of how time passes.
 
     The running dispatch provides the clock as its `now`
