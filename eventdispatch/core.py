@@ -8,7 +8,7 @@ License: Apache-2.0 (see LICENSE for details)
 '''
 from __future__ import print_function
 
-import sys, time
+import sys, time, traceback
 
 import threading, collections
 from threading import Condition, Lock, Thread
@@ -25,15 +25,12 @@ def call_when_switch_turned_on(obj, switch, switch_lock):
     '''
     def decorator(func):  # func should return void
         def wrapper(*args, **kwargs):
-            lock_obj = getattr(obj, switch_lock)
-            lock_obj.acquire()  # optionally, non-blocking acquire
-            switch_state = getattr(obj, switch)
-            if (not switch_state):  # tells you lock state @ this call, it may be released immediately after
-                lock_obj.release() # 2019-01-09 SUPER #IMPORTANT
-                raise Exception("call_when_switch_turned_on: off, doing nothing")
-            res = func(*args, **kwargs)
-            lock_obj.release()
-            return res
+            # `with` releases the lock however the call ends: switch
+            # off, a normal return, or an exception from func
+            with getattr(obj, switch_lock):
+                if not getattr(obj, switch):
+                    raise Exception("call_when_switch_turned_on: off, doing nothing")
+                return func(*args, **kwargs)
         return wrapper
     return decorator
 
@@ -131,18 +128,24 @@ class EventThread(threading.Thread):
         self._stop_event.set()
 
     def stopped(self):
-        return self._stop_event.isSet()
+        return self._stop_event.is_set()
 
     def run(self):
         # print "starting up stoppable thread"
         if self.delay_secs is not None:
             time.sleep(self.delay_secs)
-        super(EventThread, self).run()
-        # NOTE: events must deal with exceptions internally
-        if self.oneshot:
-            self.terminate()
-        if self.callback:
-            self.callback()
+        try:
+            super(EventThread, self).run()
+        except Exception:
+            # events should deal with exceptions internally; a stray
+            # one must not skip the callback, or the event is never
+            # released
+            traceback.print_exc()
+        finally:
+            if self.oneshot:
+                self.terminate()
+            if self.callback:
+                self.callback()
 
 class Event(object):
     '''
@@ -250,7 +253,7 @@ class EventDispatch(object):
             # print("dispatching %s" % (event.get_id())) # debug
             self.thread_registry[event.get_id()] = EventThread(
                 target=lambda args = args, kwargs = kwargs:\
-                    event.dispatch(self, *args, **kwargs),
+                    self._run_dispatch(event, *args, **kwargs),
                 # note that the event is dispatched with a reference
                 # to the event dispatch, giving access / control
                 # over other events
@@ -261,15 +264,47 @@ class EventDispatch(object):
             self.thread_registry[event.get_id()].start()
             # NOTE: events must deal with exceptions internally
 
+    def _log_exception(self, stage, event):
+        '''log an exception raised by an event's `stage`, with its traceback'''
+        print("{}: {} {} raised:\n{}".format(
+            getattr(self, "ed_id", type(self).__name__), stage,
+            "{}@{}".format(type(event).__name__, event.get_id()),
+            traceback.format_exc()), end="")
+
+    def _run_dispatch(self, event, *args, **kwargs):
+        '''
+        thread target: run event.dispatch. If it raises, the event
+        is marked failed (dispatch_finish then skips finish) and the
+        error is logged; the thread still reaches its callback.
+        '''
+        event._dispatch_failed = False
+        try:
+            event.dispatch(self, *args, **kwargs)
+        except Exception:
+            event._dispatch_failed = True
+            self._log_exception("dispatch", event)
+
     def dispatch_finish(self, event, *args, **kwargs):
-        '''thread callback: unregister, call finish, release the id'''
+        '''
+        thread callback: unregister, call finish, release the id.
+
+        The event is always unregistered and its id always
+        released. finish is skipped if dispatch failed; if finish
+        itself raises, the error is logged and does not stop the
+        dispatch.
+        '''
         with self.dispatch_mutex:
             event_id = event.get_id()
             self.thread_registry.pop(event_id, None)
 
-        # self.log("finishing %s" % (event.get_id())) # debug
-        event.finish(self, *args, **kwargs)
-        # ONLY the event defines what is dispatched next
-        # this includes multiple subsequent concurrent events
-
-        self.release_event_id(event_id)
+        try:
+            if getattr(event, "_dispatch_failed", False):
+                return
+            # self.log("finishing %s" % (event.get_id())) # debug
+            event.finish(self, *args, **kwargs)
+            # ONLY the event defines what is dispatched next
+            # this includes multiple subsequent concurrent events
+        except Exception:
+            self._log_exception("finish", event)
+        finally:
+            self.release_event_id(event_id)
