@@ -20,7 +20,10 @@ class CompositeSemaphore(object):
 
     right: any number of acquirers, each with its own semaphore;
     before releasing it, the releaser writes the outcome into
-    the acquirer's mutable_shared (the status).
+    the acquirer's mutable_shared (the status). A completed round
+    releases exactly the rights waiting when it completes and
+    forgets them: a right that acquires after waits for the next
+    round, and the same identifier may acquire again then.
     '''
     # not really colloidal
     def __init__(self, initial_keys):
@@ -42,6 +45,11 @@ class CompositeSemaphore(object):
         self.semaphores = {}
 
         self.semaphore_lock = threading.Lock()
+
+        # how many CSWaits use this semaphore (created or joined it),
+        # guarded by the CS registry lock: its registration is removed
+        # only when the last one cleans up
+        self.users = 0
 
         self.mutable_hb = {
             "hb" : True,
@@ -121,11 +129,17 @@ class CompositeSemaphore(object):
                         # signal acquire(s)!
                         # consider counters tuple[1]
                         status = identifier if identifier is not None else 1
-                        for s in self.semaphores.values():
-                            s[0]["status"] = status
-                            # or just look at cs.mutable_hb?
-                            s[1].release()
-                        # do not pop semaphores
+                        # take this round's rights by swapping in an
+                        # empty dict: O(1), no copy. A right that
+                        # acquires before the swap is released by this
+                        # round; one that acquires after waits for the
+                        # next. Nothing else touches `rights`, so it is
+                        # safe to iterate while acquire() goes on.
+                        with self.right_lock:
+                            rights, self.semaphores = self.semaphores, {}
+                        for mutable_shared, sem in rights.values():
+                            mutable_shared["status"] = status
+                            sem.release()
                         self.semaphore_lock.release()
 
                         # 'reset' the semaphore bookkeeping
@@ -137,11 +151,16 @@ class CompositeSemaphore(object):
             # else:
             #     print("not found", k)
 
-    def acquire(self, identifier, mutable_shared):
+    def acquire(self, identifier, mutable_shared, on_registered=None):
         '''
         register (identifier, mutable_shared) and block until a
         full round of lefts releases it.
         An identifier may acquire only once at a time.
+
+        on_registered, if given, is called once the right is
+        waiting -- registered, about to block -- so a round that
+        completes after it releases this right. If the semaphore is
+        dead, acquire returns at once and calls it first.
         '''
         # decorator?
         go = True
@@ -150,6 +169,8 @@ class CompositeSemaphore(object):
                 print("cs dead")
                 go = False
         if not go:
+            if on_registered is not None:
+                on_registered()
             return
 
         with self.right_lock:
@@ -161,14 +182,16 @@ class CompositeSemaphore(object):
                     "right identifier already exists: {}".format(
                         identifier))
 
-            self.semaphores[identifier] = (
-                mutable_shared,
-                threading.Semaphore(1)
-            )
-            self.semaphores[identifier][1].acquire()
-            # drain it, it must be re-released
+            sem = threading.Semaphore(1)
+            sem.acquire()   # drain it, it must be re-released
+            self.semaphores[identifier] = (mutable_shared, sem)
 
-        self.semaphores[identifier][1].acquire()
+        if on_registered is not None:
+            on_registered()
+
+        # block on our own semaphore: a completing round may already
+        # have swapped self.semaphores out, so never look it up again
+        sem.acquire()
 
 #######################################
 
@@ -245,6 +268,19 @@ class Collector(object):
 
 #######################################
 
+def _cs_registered(volatile, identifier):
+    '''
+    count one CSWait on `identifier` as registered (its right is
+    waiting), or as never going to register; wake the CS gate.
+    '''
+    with volatile["cs_cv_l"]:
+        pending = volatile["cs_pending"]
+        if pending.get(identifier, 0) > 0:
+            pending[identifier] -= 1
+            if pending[identifier] == 0:
+                del pending[identifier]
+        volatile["cs_cv"].notify_all()
+
 class CSWait(CommonEvent):
     '''
     wait for a set of left tokens before a pending event may run:
@@ -302,6 +338,9 @@ class CSWait(CommonEvent):
         arguments for waiting event
         '''
         self.mutable_shared = {"status" : 0}
+        self._signalled = False   # counted as registered by the gate
+        self._using = False       # holds a share of self.cs
+        self._cleaned = False
 
         ls, identifier = CSWait.parse_lefts(args[0])
 
@@ -312,96 +351,105 @@ class CSWait(CommonEvent):
         self.ls = ls
         self.identifier = identifier
 
-        if len(ls) == 0:
-            self.internal_log("no left cs keys!? bypassing")
-            self.mutable_shared["status"] = 2
+        try:
+            if len(ls) == 0:
+                self.internal_log("no left cs keys!? bypassing")
+                self.mutable_shared["status"] = 2
+                return
+
+            #######################
+
+            # must be unique
+            with self.blackboard["volatile"]["cs_registry_l"], self.blackboard["volatile"]["cs_cv_l"]:
+                if identifier in self.blackboard["volatile"]["cs_set"]: # implicit no-overlap (black/white matching TODO?)
+                    self.internal_log("cs exists")
+                    self.cs = self.blackboard["volatile"]["cs_registry"][self.ls[0]]
+                else:
+                    self.internal_log("making new cs")
+                    #######################
+
+                    # we use the 'identifier' in cs_set because
+                    # for now, CSWaits must be non-overlapping
+                    # as in, 2 CSWaits will never share any lefts
+                    # and, you can only dispatch a CSWaits of *exactly* the same lefts
+                    self.blackboard["volatile"]["cs_set"].update([identifier])
+
+                    self.cs = CompositeSemaphore(ls)
+
+                    for li in ls:
+                        # all the lefts point to the same cs
+                        self.blackboard["volatile"]["cs_registry"][li] = self.cs
+
+                # created or joined: this CSWait holds a share until
+                # it cleans up, so the registration outlives it only
+                # while another CSWait still uses the semaphore
+                self.cs.users += 1
+                self._using = True
+
+            #######################
+
+            self.prior_cb(args)
+
+            self.instance = args[1]
+
+            self.internal_log("{} cs init + acquiring".format(
+                identifier))
+
+            # this is the core mechanism: the gate is told this wait
+            # is registered only once its right is waiting
+            self.cs.acquire(
+                self.instance,
+                # separate from what ie release'd, left and right are totally different
+                self.mutable_shared,
+                on_registered=self._registered
+            )
+        except Exception:
+            # failed before or while acquiring: give the share back
+            # (finish will not run)
+            self.cleanup()
+            raise
+        finally:
+            # however dispatch ends, the gate must not wait for it
+            self._registered()
+
+    def _registered(self):
+        '''tell the CS gate this wait is waiting (once)'''
+        if self._signalled:
             return
-
-        #######################
-
-        # self.exception = False
-
-        # must be unique
-        with self.blackboard["volatile"]["cs_registry_l"] and self.blackboard["volatile"]["cs_cv_l"]:
-            if identifier in self.blackboard["volatile"]["cs_set"]: # implicit no-overlap (black/white matching TODO?)
-                self.internal_log("cs exists")
-                # self.mutable_shared["status"] = -1
-                self.cs = self.blackboard["volatile"]["cs_registry"][self.ls[0]]
-            # elif len(set.intersection(
-            #     set(self.blackboard["volatile"]["cs_registry"].keys()),
-            #     # ids)) == 0:
-            #     self.ls)) > 0:
-            #     self.internal_log("left overlap caught, rejecting CSWait attempt")
-            #     self.exception = True
-            #     return
-            else:
-                self.internal_log("making new cs")
-                #######################
-
-                # self.blackboard["volatile"]["cs_set"].update(ls)
-
-                # we use the 'identifier' in cs_set because
-                # for now, CSWaits must be non-overlapping
-                # as in, 2 CSWaits will never share any lefts
-                # and, you can only dispatch a CSWaits of *exactly* the same lefts
-                self.blackboard["volatile"]["cs_set"].update([identifier])
-
-                self.cs = CompositeSemaphore(ls)
-
-                for li in ls:
-                    # all the lefts point to the same cs
-                    self.blackboard["volatile"]["cs_registry"][li] = self.cs
-
-        #######################
-
-        # tell cs_cv waits this cs mouth is open
-        with self.blackboard["volatile"]["cs_cv_l"]:
-            self.blackboard["volatile"]["cs_cv"].notify_all()
-
-        self.internal_log("{} cs_cv notified".format(
-            self.blackboard["volatile"]["cs_set"]))
-
-        #######################
-
-        self.prior_cb(args)
-
-        self.instance = args[1]
-
-        self.internal_log("{} cs init + acquiring".format(
-            identifier))
-
-        # this is the core mechanism
-        self.cs.acquire(
-            self.instance,
-            # separate from what ie release'd, left and right are totally different
-            self.mutable_shared
-        )
+        self._signalled = True
+        _cs_registered(self.blackboard["volatile"], self.identifier)
 
     def cleanup(self):
-        '''remove this wait's semaphore + identifier from the registry'''
+        '''
+        give back this wait's share of its semaphore (once). The last
+        CSWait using a semaphore removes its registration: its lefts
+        (only those still pointing at it) and its identifier.
+        '''
+        if self._cleaned or not self._using:
+            return
+        self._cleaned = True
         self.internal_log("cleaning up {}".format(self.ls))
-        with self.blackboard["volatile"]["cs_registry_l"] and self.blackboard["volatile"]["cs_cv_l"]:
+        volatile = self.blackboard["volatile"]
+        with volatile["cs_registry_l"], volatile["cs_cv_l"]:
+            self.cs.users -= 1
+            if self.cs.users > 0:
+                # a CSWait joined this semaphore after our round: it
+                # stays registered, or no CSRelease could reach it
+                return
+            registry = volatile["cs_registry"]
+            owned = registry.get(self.ls[0]) is self.cs
             for l in self.ls:
-                if l in self.blackboard["volatile"]["cs_registry"]:
-                    cs = self.blackboard["volatile"]["cs_registry"].pop(l)
-                    del cs
-
-                # self.internal_log("popping cs_set key {}".format(l))
-                # self.blackboard["volatile"]["cs_set"].remove(
-                #     l)
-
+                if registry.get(l) is self.cs:
+                    registry.pop(l)
             # we use the 'identifier' in cs_set because
             # for now, CSWaits must be non-overlapping
             # as in, 2 CSWaits will never share any lefts
             # and, you can only dispatch a CSWaits of *exactly* the same lefts
-            if self.identifier in self.blackboard["volatile"]["cs_set"]:
-                self.blackboard["volatile"]["cs_set"].remove(
-                    self.identifier)
+            if owned:
+                volatile["cs_set"].discard(self.identifier)
 
             self.internal_log("after {}, cs_set {}".format(
-                self.blackboard["volatile"]["cs_registry"].keys(),
-                self.blackboard["volatile"]["cs_set"])
-            )
+                registry.keys(), volatile["cs_set"]))
 
     def finish(self, event_dispatch, *args, **kwargs):
         '''cleanup, then enqueue the pending event (status -1: noop)'''
@@ -511,6 +559,12 @@ class CSBQCVED(BlackboardQueueCVED):
         blackboard["volatile"]["cs_cv"] = threading.Condition(
             blackboard["volatile"]["cs_cv_l"])
 
+        # identifier -> number of dispatched CSWaits not yet waiting
+        # (under cs_cv_l). The CS gate waits on this, not on cs_set:
+        # cleanup never touches it, so a CSWait that registers and
+        # finishes before the gate looks cannot be missed.
+        blackboard["volatile"]["cs_pending"] = {}
+
     def _dispatch_cs_waits(self, blackboard):
         '''partition the queue and dispatch this batch's CSWaits
 
@@ -525,43 +579,68 @@ class CSBQCVED(BlackboardQueueCVED):
         queue is left in place.
 
         Returns (cs_instances, accepted_ids, expected_ids):
-        expected includes rejected waits' identifiers (the
-        blocking prior_cb waits on it); accepted excludes them.
+        the identifiers the blocking prior_cb waits on. Rejected
+        waits are in neither set (they never register); expected
+        equals accepted, and is kept for compatibility.
         '''
         cs_instances = []
         accepted_ids = set()
         expected_cs_ids = set()
         non_cs_instances = []
-        for instance in blackboard[self.queue_name]:
-            if instance[0] in ["CSWait"]: # CSRelease, we only demand open-the-mouth on CSWait, CSRelease we don't care
-                ids, identifier = CSWait.parse_lefts(instance[1])
 
-                # reject overlap at the dispatch level
-                # instead of in event
-                with blackboard["volatile"]["cs_registry_l"] and blackboard["volatile"]["cs_cv_l"]:
-                    if identifier in blackboard["volatile"]["cs_set"]:
-                        cs_instances.append(instance)
-                        accepted_ids.add(identifier)
-                    elif len(set.intersection(
-                        set(blackboard["volatile"]["cs_registry"].keys()),
-                        ids)) > 0:
-                        self.internal_log("left overlap caught, rejecting CSWait attempt")
-                    else:
-                        cs_instances.append(instance)
-                        accepted_ids.add(identifier)
+        # CSWaits must not overlap: two CSWaits share a left only if
+        # they have exactly the same lefts (then the later one joins
+        # the earlier one's semaphore). A CSWait is rejected if any
+        # of its lefts is held by a live CSWait (cs_registry) or by
+        # an earlier CSWait in this batch (claimed). Every check is
+        # a hash lookup per left, so a batch costs its total number
+        # of lefts, whatever the registry's size.
+        claimed = set()      # lefts of CSWaits accepted in this batch
+        batch_ids = set()    # their identifiers
+        volatile = blackboard["volatile"]
+        with volatile["cs_registry_l"], volatile["cs_cv_l"]:
+            registry = volatile["cs_registry"]
+            cs_set = volatile["cs_set"]
+            for instance in blackboard[self.queue_name]:
+                if len(instance) == 0 or instance[0] != "CSWait":
+                    non_cs_instances.append(instance)
+                    continue
 
-                # we use the 'identifier' in cs_set because
-                # for now, CSWaits must be non-overlapping
-                # as in, 2 CSWaits will never share any lefts
-                # and, you can only dispatch a CSWaits of *exactly* the same lefts
-                expected_cs_ids.update([identifier])
-            else:
-                non_cs_instances.append(instance)
+                try:
+                    ids, identifier = CSWait.parse_lefts(instance[1])
+                except Exception as e:
+                    self.internal_log(
+                        "malformed CSWait {}: {}".format(instance, e))
+                    continue
+                if identifier in cs_set or identifier in batch_ids:
+                    pass  # exactly the same lefts: joins
+                elif any(l in registry or l in claimed for l in ids):
+                    self.internal_log(
+                        "left overlap caught, rejecting CSWait {}".format(
+                            identifier))
+                    continue
+                else:
+                    claimed.update(ids)
+                    batch_ids.add(identifier)
+
+                # a rejected CSWait is never dispatched, so it never
+                # registers: only accepted ones are expected, or the
+                # blocking prior_cb would wait for it forever
+                cs_instances.append(instance)
+                accepted_ids.add(identifier)
+                expected_cs_ids.add(identifier)
 
         blackboard[self.queue_name] = non_cs_instances
 
         for cs_instance in cs_instances:
-            BlackboardQueueCVED.do_dispatch(self, blackboard, cs_instance)
+            _, identifier = CSWait.parse_lefts(cs_instance[1])
+            with volatile["cs_cv_l"]:
+                pending = volatile["cs_pending"]
+                pending[identifier] = pending.get(identifier, 0) + 1
+            if not BlackboardQueueCVED.do_dispatch(
+                    self, blackboard, cs_instance):
+                # never started: it will never register
+                _cs_registered(volatile, identifier)
 
         return cs_instances, accepted_ids, expected_cs_ids
 
@@ -584,12 +663,14 @@ class CSBQCVED(BlackboardQueueCVED):
 
         self.internal_log("expected_cs_ids {}!!!!!".format(expected_cs_ids))
         if len(expected_cs_ids) > 0:
-            self.blackboard["volatile"]["cs_cv_l"].acquire()
-            while len(set.intersection(
-                self.blackboard["volatile"]["cs_set"],
-                expected_cs_ids)) < len(expected_cs_ids):
-                self.blackboard["volatile"]["cs_cv"].wait()
-            self.blackboard["volatile"]["cs_cv_l"].release()
+            # wait until every CSWait this batch dispatched is waiting
+            # on its semaphore (or has failed): only then may a
+            # CSRelease in the batch run
+            volatile = blackboard["volatile"]
+            with volatile["cs_cv_l"]:
+                while any(volatile["cs_pending"].get(i, 0) > 0
+                          for i in expected_cs_ids):
+                    volatile["cs_cv"].wait()
 
         self.internal_log("prior_cb DONE!!!!")
 
@@ -617,10 +698,13 @@ class CSBQCVED(BlackboardQueueCVED):
                         continue
 
                 self.internal_log("k {}, v {}".format(k, v))
-                for s in v.semaphores.values():
-                    s[0]["status"] = -1
-                    # or just look at cs.mutable_hb?
-                    s[1].release()
+                # swap the waiting rights out (O(1)); a CS registered
+                # under several lefts is swapped once, released once
+                with v.right_lock:
+                    rights, v.semaphores = v.semaphores, {}
+                for mutable_shared, sem in rights.values():
+                    mutable_shared["status"] = -1
+                    sem.release()
 
 def main():
     '''standalone produce / consume demo of CompositeSemaphore'''
