@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import heapq
 import itertools
+import threading
 
 from eventdispatch.common1 import ClockedEvent, bcolors, wrap_with_prints
 from eventdispatch.composite_semaphore import CSBQCVED, CSRelease, CSWait
@@ -130,6 +131,11 @@ class SimClockCSBQCVED(CSBQCVED):
         self._seq = itertools.count()
         self._cancelled = set()
         self._cs_outstanding = set()  # CSWait ids dispatched, unregistered
+        # guards _pending, _pending_map and _cancelled: the driver
+        # schedules and fires, and cancel() may come from any thread.
+        # Never held while an event's dispatch, finish or
+        # run_outcome runs.
+        self._sched_lock = threading.Lock()
 
     # -- the dispatch seam -------------------------------------------
     def do_dispatch(self, blackboard, serialized_class_args):
@@ -161,10 +167,11 @@ class SimClockCSBQCVED(CSBQCVED):
                     "duration >= 0, got {!r}".format(duration))
             event.started_at = self.now
             event.quoted_duration = duration
-            heapq.heappush(self._pending, [
-                self.now + duration,
-                next(self._seq), event.get_id()])
-            self._pending_map[event.get_id()] = (event, dispatch_args)
+            with self._sched_lock:
+                heapq.heappush(self._pending, [
+                    self.now + duration,
+                    next(self._seq), event.get_id()])
+                self._pending_map[event.get_id()] = (event, dispatch_args)
         except Exception as e:
             self.internal_log(self.ed_id
                 + " SimClockCSBQCVED: failed dispatch %s, exception %s" % (
@@ -191,13 +198,23 @@ class SimClockCSBQCVED(CSBQCVED):
         of the event id). Returns the completed event's id, or None
         when nothing live is pending.
         """
-        while self._pending:
-            complete_at, _, event_id = heapq.heappop(self._pending)
-            if event_id in self._cancelled:
-                self._cancelled.discard(event_id)
+        while True:
+            # take the next live completion as one step under the
+            # lock, so a cancel() from another thread lands either
+            # before it (the event is cancelled) or after (it fires)
+            with self._sched_lock:
+                if not self._pending:
+                    return None
+                complete_at, _, event_id = heapq.heappop(self._pending)
+                if event_id in self._cancelled:
+                    self._cancelled.discard(event_id)
+                    entry = None
+                else:
+                    entry = self._pending_map.pop(event_id)
+            if entry is None:
                 self.release_event_id(event_id)
                 continue
-            event, dispatch_args = self._pending_map.pop(event_id)
+            event, dispatch_args = entry
             self.step_world(self.now, complete_at)
             self.now = complete_at
             bb = event.blackboard
@@ -205,12 +222,25 @@ class SimClockCSBQCVED(CSBQCVED):
                 bb["sim"].t = self.now
             self.dispatch_finish(event, *dispatch_args)
             return event_id
-        return None
+
+    def _take_pending(self, event_id):
+        """Atomically remove a pending event and mark it cancelled.
+        Returns its (event, dispatch_args), or None when the id is
+        not pending (already fired, already cancelled, never used)."""
+        with self._sched_lock:
+            entry = self._pending_map.pop(event_id, None)
+            if entry is not None:
+                self._cancelled.add(event_id)
+            return entry
 
     def cancel(self, event_id):
-        """Preempt a pending event. It never reaches finish()."""
-        self._cancelled.add(event_id)
-        self._pending_map.pop(event_id, None)
+        """Preempt a pending event. It never reaches finish().
+        Safe to call from any thread.
+
+        An id that is not pending (already finished, already
+        cancelled, or never used) is a no-op: remembering it would
+        cancel the next event to reuse the id once ids wrap."""
+        self._take_pending(event_id)
 
     @property
     def has_pending(self) -> bool:
@@ -222,10 +252,9 @@ class SimClockCSBQCVED(CSBQCVED):
 
     def time_to_next(self):
         """Simulated time until the next live completion, or None."""
-        for complete_at, _, event_id in sorted(self._pending):
-            if event_id not in self._cancelled:
-                return complete_at - self.now
-        return None
+        with self._sched_lock:
+            live = [c for c, _, i in self._pending if i not in self._cancelled]
+        return (min(live) - self.now) if live else None
 
     # -- the CS gate (replaces CSBQCVED.prior_cb's blocking wait) -----
     def prior_cb(self, blackboard):
@@ -238,10 +267,9 @@ class SimClockCSBQCVED(CSBQCVED):
         while any accepted identifier is still unregistered, and
         run() breaks the drain cycle on False. The outstanding
         set is stateful across cycles: a CSWait dispatched in
-        one cycle keeps the gate closed in the next until it
-        registers. (A rejected CSWait does not gate -- the base
-        counts it in its expected set anyway, one divergence,
-        deliberately.)
+        one cycle keeps the gate closed in the next until it is
+        waiting on its semaphore. (A rejected CSWait does not gate, here or in
+        the base.)
 
         CSReleases, which the base leaves to the drain, are
         dispatched threaded here once the gate is open: they
@@ -253,7 +281,13 @@ class SimClockCSBQCVED(CSBQCVED):
         _, accepted_ids, _ = super()._dispatch_cs_waits(blackboard)
 
         self._cs_outstanding |= accepted_ids
-        self._cs_outstanding -= blackboard["volatile"]["cs_set"]
+        volatile = blackboard["volatile"]
+        with volatile["cs_cv_l"]:
+            # outstanding until waiting on its semaphore (cs_pending);
+            # never judged by cs_set, which cleanup empties
+            self._cs_outstanding = {
+                i for i in self._cs_outstanding
+                if volatile["cs_pending"].get(i, 0) > 0}
         if len(self._cs_outstanding) > 0:
             self.internal_log(
                 "SimClockCSBQCVED: CS gate closed, awaiting {}".format(
@@ -270,67 +304,22 @@ class SimClockCSBQCVED(CSBQCVED):
                 super().do_dispatch(blackboard, release)
         return True
 
-    # -- the advance driver (replaces BlackboardQueueCVED.run) --------
-    def run(self, blackboard,
-        prefix,
-        empty_cv_name = None,
-        debug_color = None):
-        assert(blackboard is not None)
+    # -- the advance driver: hooks on BlackboardQueueCVED.run --------
+    def idle(self, blackboard):
+        """Park only at true idle: nothing queued, and nothing
+        scheduled -- scheduled completions are work, and only this
+        driver fires them."""
+        return (len(blackboard[self.queue_name]) == 0 and
+                len(self._pending_map) == 0)
 
-        if (debug_color is not None):
-            wrap_instance_method(self, 'log',
-                wrap_with_prints(debug_color, bcolors.ENDC))
-            wrap_instance_method(self, 'internal_log',
-                wrap_with_prints(debug_color, bcolors.ENDC))
-
-        while(blackboard[self.hb_key]):
-            blackboard[self.mutex_name].acquire()
-            # park only at true idle: nothing queued, nothing in flight
-            while blackboard[self.hb_key] and (
-                len(blackboard[self.queue_name]) == 0) and (
-                len(self._pending_map) == 0):
-                blackboard[self.cv_name].wait()
-
-            if len(blackboard[self.queue_name]) == 0 and (
-                len(self._pending_map) == 0):
-                # woken with no work: shutdown
-                blackboard[self.mutex_name].release()
-                break
-
-            ##### drain cycle: prior_cb gates; False breaks it #####
-            gate_open = self.prior_cb(blackboard)
-
-            if gate_open:
-                while len(blackboard[self.queue_name]) > 0:
-                    serialized_class_args = blackboard[self.queue_name].pop(0)
-
-                    if not self.do_dispatch(blackboard, serialized_class_args):
-                        self.internal_log(self.name + " failed dispatching something: {}".format(
-                            serialized_class_args))
-                        continue
-
-                self.post_cb(blackboard)
-            ############################################################
-
-            blackboard[self.mutex_name].release()
-
-            # fire one completion; its finish() may enqueue successors,
-            # which the next cycle quotes at the new now
-            if len(self._pending_map) > 0:
-                self.advance_one()
-            elif not gate_open:
-                # gated, nothing in flight: park on cs_cv until a
-                # registration notifies it (the timeout backstops
-                # shutdown, which signals the queue cv instead)
-                with blackboard["volatile"]["cs_cv_l"]:
-                    blackboard["volatile"]["cs_cv"].wait(0.1)
-
-            if empty_cv_name is not None:
-                if len(blackboard[self.queue_name]) == 0 and\
-                    empty_cv_name in blackboard:
-                    self.internal_log("SimClockCSBQCVED: notifying " + empty_cv_name)
-                    blackboard[empty_cv_name].acquire()
-                    blackboard[empty_cv_name].notify_all()
-                    blackboard[empty_cv_name].release()
-
-        self.internal_log(self.name + " shutdown")
+    def after_drain(self, blackboard, gate_open):
+        """Fire one completion per cycle (outside the queue lock);
+        its finish() may enqueue successors, which the next cycle
+        quotes at the new now. Gated with nothing scheduled: park
+        on cs_cv until a registration notifies it (the timeout
+        backstops shutdown, which signals the queue cv instead)."""
+        if len(self._pending_map) > 0:
+            self.advance_one()
+        elif not gate_open:
+            with blackboard["volatile"]["cs_cv_l"]:
+                blackboard["volatile"]["cs_cv"].wait(0.1)

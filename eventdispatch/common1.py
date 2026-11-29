@@ -207,6 +207,12 @@ class TimerWait(CommonEvent):
     enqueues the pending events (a timed CSRelease). An actor can
     set the blackboard status to TIMERWAIT_BAILED to make the
     finish a noop instead.
+
+    The entry lives at blackboard["<key>_timer"]. Each TimerWait
+    keeps a reference to its own entry: if a second TimerWait on the
+    same key replaces it, the first still reads its own status and
+    never removes the second's entry. An actor bailing
+    "<key>_timer" bails the most recent TimerWait on that key.
     '''
     debug_color = bcolors.CYAN
 
@@ -227,18 +233,19 @@ class TimerWait(CommonEvent):
 
         self.right_k = args[1] # csrelease key to release
         self.k = "{}_timer".format(self.right_k)
-        self.blackboard[self.k] = {
+        self.entry = {
             'timer' : threading.Event(),
             'status' : TIMERWAIT_TIMEOUT # this is default
         }
+        self.blackboard[self.k] = self.entry
 
         self.log("TimerWait sleeping for {} to CSRelease {}".format(
             args[0], args[1]))
 
-        self.blackboard[self.k]['timer'].wait(args[0])
+        self.entry['timer'].wait(args[0])
 
     def finish(self, event_dispatch, *args, **kwargs):
-        if self.blackboard[self.k]['status'] == TIMERWAIT_TIMEOUT:
+        if self.entry['status'] == TIMERWAIT_TIMEOUT:
             pending = self.get_pending(args)
             self.internal_log(
                 "TimerWait unblocking {}".format(
@@ -251,10 +258,12 @@ class TimerWait(CommonEvent):
             self.blackboard[event_dispatch.cv_name].notify(1)
             self.blackboard[event_dispatch.cv_name].release()
 
-        elif self.blackboard[self.k]['status'] == TIMERWAIT_BAILED:
+        elif self.entry['status'] == TIMERWAIT_BAILED:
             self.log("TimerWait bailed! noop")
 
-        self.blackboard.pop(self.k)
+        # remove the entry only if it is still this TimerWait's
+        if self.blackboard.get(self.k) is self.entry:
+            self.blackboard.pop(self.k, None)
 
 class BlackboardQueueCVED(EventDispatch):
     '''
@@ -370,15 +379,57 @@ class BlackboardQueueCVED(EventDispatch):
 
         return True
 
+    # -- the drain loop: one run(), shared by every queue dispatch ----
+    # Subclasses change what idle means, what a drain cycle does
+    # after the drain, and whether the CS gate opens -- through the
+    # hooks below -- never by rewriting run().
+
+    def idle(self, blackboard):
+        '''
+        hook: True when there is no work, so run() may wait on the
+        queue cv. Called with the queue lock held.
+        Base: the queue is empty.
+        '''
+        return len(blackboard[self.queue_name]) == 0
+
+    def drain(self, blackboard):
+        '''take every queued item, in order, and dispatch it;
+        failed items are logged and skipped'''
+        # take the queue a batch at a time and clear it in place
+        # (pop(0) per item shifts the whole list: n^2 for n items);
+        # loop in case dispatching an item appended more
+        queue = blackboard[self.queue_name]
+        while len(queue) > 0: # buffer and [drain]
+            batch = list(queue)
+            del queue[:]
+            for serialized_class_args in batch:
+                if not self.do_dispatch(blackboard, serialized_class_args):
+                    self.internal_log(self.name + " failed dispatching something: {}".format(
+                        serialized_class_args))
+
+    def after_drain(self, blackboard, gate_open):
+        '''
+        hook: runs once per cycle, after the drain, with the queue
+        lock released. gate_open is prior_cb's verdict.
+        Base: nothing.
+        '''
+        pass
+
     def run(self, blackboard, # expected, dict
         prefix, # expected, str
         empty_cv_name = None, # expected, str
         debug_color = None):
         '''
-        thread target: wait on the cv, drain the queue
-        (prior_cb, do_dispatch each item, post_cb), notify
-        empty_cv_name when drained. Exits when <name>_hb goes
-        False and the cv is notified.
+        thread target: wait on the cv while idle(), then run one
+        cycle -- prior_cb, drain, post_cb under the queue lock,
+        then after_drain outside it -- and notify empty_cv_name
+        when the queue is empty. Exits when <name>_hb goes False
+        and the cv is notified with no work left.
+
+        prior_cb may return False to close the CS gate for this
+        cycle: the drain and post_cb are skipped, and the queue
+        stays queued. Any other return (the base returns None)
+        leaves the gate open.
         '''
         assert(blackboard is not None)
 
@@ -392,51 +443,33 @@ class BlackboardQueueCVED(EventDispatch):
             # [example] decorator
 
         while(blackboard[self.hb_key]):
-            blackboard[self.mutex_name].acquire()
-            # syntax in while bool expression (cv predicate) is key
-            while blackboard[self.hb_key] and (
-                len(blackboard[self.queue_name]) == 0):
-                blackboard[self.cv_name].wait()
-            # Wait until notified or until a timeout occurs.
-            # If the calling thread has not acquired the lock
-            # when this method is called,
-            # a RuntimeError is raised.
-            # add conditions (predicates) to protect
-            # against spurious wakeups prior or after
-            # condition is actually met
+            # the queue lock is held for the wait and the whole drain;
+            # `with` releases it on every exit: the shutdown break,
+            # and an exception in a hook
+            with blackboard[self.mutex_name]:
+                # the predicate guards against spurious wakeups
+                while blackboard[self.hb_key] and self.idle(blackboard):
+                    blackboard[self.cv_name].wait()
 
-            ############################################################
+                # woken by the shutdown procedure, with no work left
+                if self.idle(blackboard):
+                    self.internal_log(self.name + ": woken from shutdown")
+                    break
 
-            # could be woken from shutdown procedure
-            if len(blackboard[self.queue_name]) == 0:
-                self.internal_log("BlackboardQueueCVED: woken from shutdown")
-                break
+                ##### core ED logic, done while self.mutex_name is held ####
+                gate_open = self.prior_cb(blackboard) is not False
+                if gate_open:
+                    self.drain(blackboard)
+                    self.post_cb(blackboard)
+                ############################################################
 
-            ##### core ED logic, done while self.mutex_name is held ####
-
-            # for now, expose this so other types can override it
-            # so we don't need to re-write the whole thing
-            self.prior_cb(blackboard)
-
-            while len(blackboard[self.queue_name]) > 0: # buffer and [drain]
-                serialized_class_args = blackboard[self.queue_name].pop(0)
-
-                if not self.do_dispatch(blackboard, serialized_class_args):
-                    self.internal_log(self.name + " failed dispatching something: {}".format(
-                        serialized_class_args))
-                    continue
-
-            self.post_cb(blackboard)
-
-            ############################################################
-
-            blackboard[self.mutex_name].release()
+            self.after_drain(blackboard, gate_open)
 
             # ED tries to 'cleanup'
             if empty_cv_name is not None:
                 if len(blackboard[self.queue_name]) == 0 and\
                     empty_cv_name in blackboard:
-                    self.internal_log("BlackboardQueueCVED: notifying " + empty_cv_name)
+                    self.internal_log(self.name + ": notifying " + empty_cv_name)
                     blackboard[empty_cv_name].acquire()
                     blackboard[empty_cv_name].notify_all()
                     blackboard[empty_cv_name].release()

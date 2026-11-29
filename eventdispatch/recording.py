@@ -273,17 +273,32 @@ class RecordingMixin:
         if not isinstance(event, RecordingEvent):
             return super(RecordingMixin, self).dispatch_finish(
                 event, *args, **kwargs)
+        # The event is always released. If run_outcome raised (on
+        # the wall clock, on the event's thread; on the sim clock,
+        # here), the error is logged, no record is written, and the
+        # dispatch carries on. _settle's refusal with an engine
+        # attached still raises: it is a configuration error.
         event_id = event.get_id()
         with self.dispatch_mutex:
             self.thread_registry.pop(event_id, None)
-        outcome = self._outcome_of(event, *args, **kwargs)
-        if self._was_preempted(event):
-            self._record_preempted(event, args, partial_outcome=outcome)
-        else:
-            self._record(event, args, outcome)
-            self._settle(event)
-        self.release_event_id(event_id)
-        return outcome
+        try:
+            if getattr(event, "_dispatch_failed", False):
+                self._was_preempted(event)   # forget it as live
+                return None
+            try:
+                outcome = self._outcome_of(event, *args, **kwargs)
+            except Exception:
+                self._log_exception("run_outcome", event)
+                self._was_preempted(event)
+                return None
+            if self._was_preempted(event):
+                self._record_preempted(event, args, partial_outcome=outcome)
+            else:
+                self._record(event, args, outcome)
+                self._settle(event)
+            return outcome
+        finally:
+            self.release_event_id(event_id)
 
     # -- hooks (per clock) ------------------------------------------
     def _outcome_of(self, event, *args, **kwargs):
@@ -354,11 +369,13 @@ class SimClockRecordingDispatch(RecordingMixin, SimClockCSBQCVED):
     def cancel(self, event_id):
         """Preempt a pending event: it never runs. A recording
         event gets its PREEMPTED record now."""
-        entry = self._pending_map.get(event_id)
+        # take it first, atomically: if the driver has already taken
+        # it to fire, this is a no-op and no PREEMPTED record is
+        # written for an event that completes
+        entry = self._take_pending(event_id)
         if entry is not None and isinstance(entry[0], RecordingEvent):
             event, dispatch_args = entry
             self._record_preempted(event, dispatch_args)
-        super(SimClockRecordingDispatch, self).cancel(event_id)
 
 
 class WallClockRecordingDispatch(RecordingMixin, CSBQCVED):
@@ -393,7 +410,14 @@ class WallClockRecordingDispatch(RecordingMixin, CSBQCVED):
             self._live[event_id] = event
 
         def work(event=event, args=args, kwargs=kwargs):
-            event._outcome = event.run_outcome(self, *args, **kwargs)
+            # a raise marks the event failed: dispatch_finish then
+            # releases it without a record
+            event._dispatch_failed = False
+            try:
+                event._outcome = event.run_outcome(self, *args, **kwargs)
+            except Exception:
+                event._dispatch_failed = True
+                self._log_exception("run_outcome", event)
 
         with self.dispatch_mutex:
             self.thread_registry[event_id] = EventThread(
